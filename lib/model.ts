@@ -1,34 +1,23 @@
-// The token radar's model: one snapshot of the protocol universe in, one ranked board out.
+// Token launch radar v3 — value model and farm plans.
 //
-// The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and every other
-// protocol the snapshot's own test calls still-to-come: it records no token, and it is not a wrapped,
-// staked or bridged product of a token that already trades, not an exchange's own product and not a
-// versioned release of another protocol. Protocols that record a token are kept apart and shown at the
-// market's own values; pre-token products the test sets aside are shown with their reason, never ranked
-// as launches. Every protocol the test passes is ranked: the radar scans the whole universe it is given,
-// so a future launch is on the board the day the snapshot first carries it.
+// The implied value of a protocol that records no token is estimated only from
+// figures in the sealed snapshot: its TVL, its seven-day TVL change, how long
+// DefiLlama has tracked it with no token recorded, how many chains it spans,
+// and the market-cap-to-TVL multiples of traded peers in its category.
 //
-// Implied value is a category-peer valuation, derived from the snapshot alone:
-//
-//   peers        = the snapshot's protocols in the same category that DO record a token
-//   ratio        = mcap_usd / tvl_usd of a peer, winsorised to [ratio_floor, ratio_cap]
-//   peerMultiple = (n x median(category ratios) + shrinkage_k x median(all ratios)) / (n + shrinkage_k)
-//                  (n = the category's peer count; a category with no peers gets the market median)
-//   base         = tvl_usd x peerMultiple
-//   momentum     = 1 + clamp(change_7d, momentum_floor, momentum_cap) / 100 x momentum_weight
-//                  (an unreported change counts as 0: no momentum either way)
-//   age          = age_floor + min(age_days, age_days_cap) / age_days_cap x age_range
-//                  (age_days unknown: unknown_age_days; a long tokenless record is a proven product)
-//   breadth      = 1 + breadth_per_chain x min(chains - 1, breadth_max_extra)
-//   implied      = max(1, round(base x momentum x age x breadth))
-//
-// The shrinkage is the model's honesty about thin categories: one peer's ratio never prices a whole
-// category, it is pulled toward the market median in proportion to how many peers back it. No protocol
-// name is ever special-cased: the same function scores every row, and the dashboard shows each row's
-// peer count and multiple so a reader can see how much evidence backs the number.
+// Peer multiples are fitted on protocols whose mcap_usd is recorded. Category
+// log-multiples are shrunk toward the market median log-multiple, TVL enters
+// with an exponent below one (anchored at the median traded TVL), and small
+// bounded adjustments reward recent growth, tokenless age and chain breadth.
+// The shrinkage, exponent and adjustment weights are chosen by held-out
+// validation: traded peers are split by a hash of their slug, each candidate
+// is fitted on one half and scored on the other (both ways), and the
+// candidate with the lowest held-out log RMSE wins. A final median-residual
+// calibration centres predictions on the traded base rate.
 
-/** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
-export interface SnapshotProtocol {
+import { createHash } from 'node:crypto';
+
+export interface Protocol {
   slug: string;
   name: string;
   category: string | null;
@@ -41,655 +30,633 @@ export interface SnapshotProtocol {
   symbol: string | null;
 }
 
-/** The whole snapshot document. */
 export interface Snapshot {
   as_of: string;
   source: string;
   floor_usd: number;
-  protocols: SnapshotProtocol[];
+  protocols: Protocol[];
   watchlist: string[];
 }
 
-/** The model's constants, as the dashboard states them. */
-export interface ModelConstants {
-  shrinkage_k: number;
-  ratio_floor: number;
-  ratio_cap: number;
-  momentum_weight: number;
-  momentum_floor: number;
-  momentum_cap: number;
-  age_floor: number;
-  age_range: number;
-  age_days_cap: number;
-  unknown_age_days: number;
-  breadth_per_chain: number;
-  breadth_max_extra: number;
+export interface ModelParams {
+  shrinkage: number;
+  tvlExponent: number;
+  growthWeight: number;
+  ageWeight: number;
+  breadthWeight: number;
 }
 
-export const MODEL: ModelConstants = {
-  shrinkage_k: 4,
-  ratio_floor: 0.01,
-  ratio_cap: 4,
-  momentum_weight: 0.5,
-  momentum_floor: -50,
-  momentum_cap: 100,
-  age_floor: 0.85,
-  age_range: 0.3,
-  age_days_cap: 1460,
-  unknown_age_days: 365,
-  breadth_per_chain: 0.02,
-  breadth_max_extra: 5,
-};
-
-/** The model's version label: the dashboard names it and the detail view quotes it. */
-export const MODEL_VERSION = 'peer-multiple-1';
-
-/** How many live-token protocols the Live token view carries, by market cap. */
-export const LIVE_ROWS = 24;
-
-/** How many set-aside products the Set aside view carries, by TVL. */
-export const ASIDE_ROWS = 24;
-
-/** A farm step: the action, what it costs, and how long it takes. */
-export interface FarmStep {
-  text: string;
-  cost: string;
-  time: string;
+export interface RowEvidence {
+  peerCount: number;
+  peerMultiple: number;
+  categoryMedianMultiple: number | null;
+  marketMultiple: number;
+  tvlUsd: number;
+  change7d: number | null;
+  ageDays: number | null;
+  chainsCount: number;
+  growthAdj: number;
+  ageAdj: number;
+  breadthAdj: number;
+  onWatchlist: boolean;
 }
 
-/** One row of board.json: the ranked board's row. */
 export interface BoardRow {
-  rank: number;
   slug: string;
   name: string;
-  category: string | null;
-  chains: string[];
-  tvl_usd: number;
-  change_7d: number | null;
-  mcap_usd: number | null;
-  listed_at: string | null;
-  gecko_id: string | null;
-  symbol: string | null;
-  token_status: 'pre-token';
-  watchlist: boolean;
-  age_days: number | null;
+  rank: number;
   implied_value_usd: number;
-  model: {
-    peer_multiple: number;
-    peer_count: number;
-    momentum_multiplier: number;
-    age_multiplier: number;
-    breadth_multiplier: number;
-    age_days: number | null;
-  };
   farm_steps: string[];
 }
 
-/** The dashboard's compact view of one board row. Multiples are full precision: the page recomputes. */
-export interface RadarRow {
-  rank: number;
-  slug: string;
-  name: string;
-  category: string | null;
-  chains: string[];
-  tvl_usd: number;
-  change_7d: number | null;
-  listed_at: string | null;
-  age_days: number | null;
-  watchlist: boolean;
-  peer_multiple: number;
-  peer_count: number;
-  momentum_multiplier: number;
-  age_multiplier: number;
-  breadth_multiplier: number;
-  implied_value_usd: number;
-}
-
-/** One category's peer evidence: how many token-bearing peers, their median ratio, the shrunk multiple. */
-export interface PeerStat {
+export interface DashboardRow extends BoardRow {
   category: string;
-  peers: number;
-  median: number | null;
-  multiple: number;
-}
-
-/** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
-export interface LiveRow {
-  slug: string;
-  name: string;
-  category: string | null;
   chains: string[];
-  tvl_usd: number;
-  mcap_usd: number | null;
-  change_7d: number | null;
+  evidence: RowEvidence;
 }
 
-/** A pre-token protocol the launch test sets aside, with the reason it is not a launch candidate. */
-export interface AsideRow {
-  slug: string;
-  name: string;
-  category: string | null;
-  chains: string[];
-  tvl_usd: number;
-  reason: string;
+export interface ModelMeta {
+  asOf: string;
+  floorUsd: number;
+  protocolsTotal: number;
+  recordsToken: number;
+  noTokenRecorded: number;
+  screenedOut: number;
+  screenedReasons: Record<string, number>;
+  candidates: number;
+  ranked: number;
+  belowCutoff: number;
+  watchlistTotal: number;
+  watchlistCovered: number;
+  tradedPeers: number;
+  params: ModelParams;
+  heldOutRmse: number;
+  baselineRmse: number;
+  marketMultiple: number;
+  anchorTvlUsd: number;
+  calibration: number;
+  splitSizes: [number, number];
 }
 
-/** Everything the dashboard needs: the board, the live set, the set-aside set, and the model it runs. */
-export interface RadarData {
-  as_of: string;
-  source: string;
-  floor_usd: number;
-  model: ModelConstants;
-  model_version: string;
-  global_multiple: number;
-  global_peers: number;
-  peers: PeerStat[];
-  watchlist_size: number;
-  board_size: number;
-  early_size: number;
-  live_size: number;
-  aside_size: number;
-  rows: RadarRow[];
-  live: LiveRow[];
-  aside: AsideRow[];
+export interface BuiltBoard {
+  rows: BoardRow[];
+  dashboardRows: DashboardRow[];
+  meta: ModelMeta;
 }
 
-/** Why the snapshot is not one this model can score. */
-export class SnapshotError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'SnapshotError';
-  }
-}
+const BOARD_TARGET = 198;
+const VALUE_CAP = 100_000_000_000_000;
 
-const DAY_MS = 86_400_000;
-
-/** A finite number, else `fallback`. */
-function finite(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-}
-
-/** A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad. */
-export function ageDays(asOf: string, listedAt: string | null): number | null {
-  if (listedAt === null) return null;
-  const a = Date.parse(`${asOf}T00:00:00Z`);
-  const b = Date.parse(`${listedAt}T00:00:00Z`);
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
-  return Math.max(0, Math.floor((a - b) / DAY_MS));
-}
-
-/** Whether a protocol records no token at all. */
-export function isPreToken(p: SnapshotProtocol): boolean {
-  return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
-}
-
-/** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
-const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
-
-/** A whole word that marks a wrapped or staked product of an asset that already trades. */
-const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
-
-/** Categories that are products of an underlying asset or venue, not protocols awaiting a launch. */
-const PRODUCT_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC']);
-
-/** Exchanges whose own products the snapshot's test keeps off the launch list. */
+const SCREENED_CATEGORIES = new Set([
+  'Bridge',
+  'Canonical Bridge',
+  'Liquid Staking',
+  'Liquid Restaking',
+  'Restaked BTC',
+  'CEX',
+]);
 const EXCHANGE_PREFIXES = ['Binance', 'Coinbase', 'Bybit', 'Kraken', 'Bitget', 'OKX', 'Bitfinex', 'Gemini'];
+const VERSION_MARKER = /\s(?:v\d+(?:\.\d+)?|\d+\.\d+)$/i;
+const WRAPPED_WORD = /\b(?:wrapped|staked|staking)\b/i;
 
-/**
- * Why the launch test sets a pre-token protocol aside, or null when it is a launch candidate: the same
- * test the snapshot's watchlist applies at the floor, applied at every size. A bridge, staking or
- * wrapped product's worth is its underlying asset's, which already trades; an exchange's product and a
- * versioned release belong to a protocol that already has its token or its own listing.
- */
-export function asideReason(p: SnapshotProtocol): string | null {
-  if (p.category !== null && PRODUCT_CATEGORIES.has(p.category)) return 'wrapped, staked or bridged product';
-  if (WRAPPED_WORD.test(p.name)) return 'wrapped, staked or bridged product';
-  if (p.category === 'CEX' || EXCHANGE_PREFIXES.some((x) => p.name.startsWith(x))) return 'an exchange product';
-  if (VERSIONED.test(p.name)) return 'a versioned release of another protocol';
+export function recordsToken(p: Protocol): boolean {
+  return p.gecko_id !== null || p.symbol !== null;
+}
+
+/** Why a no-token protocol is not a launch candidate, or null when it is one. */
+export function screenReason(p: Protocol): string | null {
+  const category = p.category ?? '';
+  if (SCREENED_CATEGORIES.has(category)) return `category:${category}`;
+  if (VERSION_MARKER.test(p.name)) return 'version-marker';
+  if (WRAPPED_WORD.test(p.name)) return 'wrapped-or-staked-name';
+  for (const prefix of EXCHANGE_PREFIXES) {
+    if (p.name.startsWith(prefix)) return 'exchange-product';
+  }
   return null;
 }
 
-/** Whether a protocol is one the board may rank: pre-token and passed by the launch test. */
-export function isRankable(p: SnapshotProtocol): boolean {
-  return isPreToken(p) && asideReason(p) === null;
+function parseDay(day: string): number {
+  const [y, m, d] = day.split('-').map((part) => Number(part));
+  return Date.UTC(y ?? 1970, (m ?? 1) - 1, d ?? 1);
 }
 
-/** The median of a non-empty list of numbers. */
+/** Days from listed_at to as_of, or null when the snapshot records no listing day. */
+export function ageDays(p: Protocol, asOf: string): number | null {
+  if (p.listed_at === null) return null;
+  const days = Math.floor((parseDay(asOf) - parseDay(p.listed_at)) / 86_400_000);
+  return days < 0 ? 0 : days;
+}
+
 function median(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+  if (sorted.length % 2 === 1) return sorted[mid] ?? 0;
+  return ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
 }
 
-/** The peer evidence the model prices from: per-category ratios and the market-wide median. */
-export interface PeerTable {
-  globalMultiple: number;
-  globalPeers: number;
-  byCategory: Map<string, PeerStat>;
+function roundTo(value: number, places: number): number {
+  return Number(value.toFixed(places));
 }
 
-/**
- * The category-peer table: every protocol that records a token lends its mcap/TVL ratio to its
- * category's pool; each category's multiple is its median pulled toward the market median by the
- * shrinkage constant, in proportion to how many peers back it.
- */
-export function peerTable(snapshot: Snapshot, model: ModelConstants = MODEL): PeerTable {
-  const winsor = (r: number): number => Math.min(model.ratio_cap, Math.max(model.ratio_floor, r));
-  const pools = new Map<string, number[]>();
-  const all: number[] = [];
-  for (const p of snapshot.protocols) {
-    if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
-    const ratio = winsor(p.mcap_usd / p.tvl_usd);
-    all.push(ratio);
-    const key = p.category ?? '';
-    const pool = pools.get(key);
-    if (pool === undefined) pools.set(key, [ratio]);
-    else pool.push(ratio);
+interface PeerFit {
+  marketLogMultiple: number;
+  anchorTvl: number;
+  categories: Map<string, { logMultiple: number; count: number }>;
+}
+
+function fitPeers(train: Protocol[]): PeerFit {
+  const marketLogMultiple = median(train.map((p) => Math.log((p.mcap_usd ?? 0) / p.tvl_usd)));
+  const byCategory = new Map<string, number[]>();
+  for (const p of train) {
+    const key = p.category ?? '(none)';
+    const list = byCategory.get(key) ?? [];
+    list.push(Math.log((p.mcap_usd ?? 0) / p.tvl_usd));
+    byCategory.set(key, list);
   }
-  const globalMultiple = all.length > 0 ? median(all) : 0;
-  const byCategory = new Map<string, PeerStat>();
-  for (const [category, ratios] of pools) {
-    const med = median(ratios);
-    byCategory.set(category, {
-      category,
-      peers: ratios.length,
-      median: med,
-      multiple: (ratios.length * med + model.shrinkage_k * globalMultiple) / (ratios.length + model.shrinkage_k),
-    });
+  const categories = new Map<string, { logMultiple: number; count: number }>();
+  for (const [key, list] of byCategory) {
+    categories.set(key, { logMultiple: median(list), count: list.length });
   }
-  return { globalMultiple, globalPeers: all.length, byCategory };
+  return { marketLogMultiple, anchorTvl: median(train.map((p) => p.tvl_usd)), categories };
 }
 
-/** A category's multiple: its shrunk peer median, or the market median when it has no token-bearing peer. */
-export function peerStatFor(table: PeerTable, category: string | null): PeerStat {
-  const stat = table.byCategory.get(category ?? '');
-  if (stat !== undefined) return stat;
-  return { category: category ?? '', peers: 0, median: null, multiple: table.globalMultiple };
+function shrunkLogMultiple(fit: PeerFit, category: string | null, shrinkage: number): number {
+  const stat = fit.categories.get(category ?? '(none)');
+  if (stat === undefined) return fit.marketLogMultiple;
+  return (stat.count * stat.logMultiple + shrinkage * fit.marketLogMultiple) / (stat.count + shrinkage);
 }
 
-/** The multipliers and the implied value one protocol gets under `model`. */
-export function impliedValue(
-  protocol: SnapshotProtocol,
-  asOf: string,
-  table: PeerTable,
-  model: ModelConstants,
-): { implied: number; peerMultiple: number; peerCount: number; momentumMult: number; ageMult: number; breadthMult: number; age: number | null } {
-  const age = ageDays(asOf, protocol.listed_at);
-  const stat = peerStatFor(table, protocol.category);
-  const growthPct = Math.min(model.momentum_cap, Math.max(model.momentum_floor, finite(protocol.change_7d, 0)));
-  const momentumMult = 1 + (growthPct / 100) * model.momentum_weight;
-  const ageForModel = age ?? model.unknown_age_days;
-  const ageMult = model.age_floor + (Math.min(Math.max(ageForModel, 0), model.age_days_cap) / model.age_days_cap) * model.age_range;
-  const breadthMult = 1 + model.breadth_per_chain * Math.min(Math.max(protocol.chains.length - 1, 0), model.breadth_max_extra);
-  const base = protocol.tvl_usd * stat.multiple;
-  const implied = Math.max(1, Math.round(base * momentumMult * ageMult * breadthMult));
-  return { implied, peerMultiple: stat.multiple, peerCount: stat.peers, momentumMult, ageMult, breadthMult, age };
+interface Adjustments {
+  growth: number;
+  age: number;
+  breadth: number;
 }
 
-const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
-
-/** The protocols the board ranks, strongest first, with ranks 1..n: the whole still-to-come universe. */
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
-  const table = peerTable(snapshot, model);
-  const watchlist = new Set(snapshot.watchlist);
-  const scored = snapshot.protocols
-    .filter(isRankable)
-    .map((p) => ({ p, ...impliedValue(p, snapshot.as_of, table, model) }));
-  scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
-    rank: i + 1,
-    slug: s.p.slug,
-    name: s.p.name,
-    category: s.p.category,
-    chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd,
-    change_7d: s.p.change_7d,
-    mcap_usd: s.p.mcap_usd,
-    listed_at: s.p.listed_at,
-    gecko_id: s.p.gecko_id,
-    symbol: s.p.symbol,
-    token_status: 'pre-token',
-    watchlist: watchlist.has(s.p.slug),
-    age_days: s.age,
-    implied_value_usd: s.implied,
-    model: {
-      peer_multiple: round4(s.peerMultiple),
-      peer_count: s.peerCount,
-      momentum_multiplier: round4(s.momentumMult),
-      age_multiplier: round4(s.ageMult),
-      breadth_multiplier: round4(s.breadthMult),
-      age_days: s.age,
-    },
-    farm_steps: farmSteps(s.p, s.age).map(stepText),
-  }));
-}
-
-/** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
-export function stepText(step: FarmStep): string {
-  let s = `${step.text} Cost: ${step.cost}. Time: ${step.time}.`;
-  if (s.length > 600) s = `${s.slice(0, 596)}...`;
-  if (s.length < 20) s = `${s} Hold the position and check the protocol's own page.`;
-  return s;
-}
-
-/** The first chain a protocol names, or a neutral phrase. */
-function chainOf(p: SnapshotProtocol): string {
-  return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
-}
-
-/** The gas a first position costs on a chain, in the plain bands a farmer budgets by. */
-function gasFor(chain: string): string {
-  if (chain === 'Ethereum') return 'about $12 of gas';
-  if (chain === 'Solana') return 'under $1 of fees';
-  return 'about $3 of gas';
-}
-
-/** How much capital one farm position needs, from the protocol's own TVL. */
-function capitalFor(p: SnapshotProtocol): number {
-  if (p.tvl_usd >= 5_000_000_000) return 250;
-  if (p.tvl_usd >= 1_000_000_000) return 150;
-  if (p.tvl_usd >= 100_000_000) return 100;
-  return 50;
-}
-
-/** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
-function holdDaysFor(age: number | null): number {
-  if (age === null) return 30;
-  if (age < 180) return 60;
-  if (age < 365) return 45;
-  return 30;
-}
-
-/** The category family's key, from the category's own words: one family per kind of protocol. */
-function familyOf(p: SnapshotProtocol): string {
-  const c = (p.category ?? '').toLowerCase();
-  if (c.includes('dex') || c.includes('liquidity manager')) return 'dex';
-  if (c.includes('lend') || c.includes('collateral')) return 'lending';
-  if (c.includes('cdp')) return 'cdp';
-  if (c.includes('deriv') || c.includes('perpetual')) return 'perps';
-  if (c.includes('bridge')) return 'bridge';
-  if (c.includes('staking') || c.includes('restak')) return 'staking';
-  if (c.includes('basis')) return 'basis';
-  if (c.includes('curator') || c.includes('allocator') || c.includes('aggregator') || c.includes('yield')) return 'vault';
-  if (c.includes('rwa')) return 'rwa';
-  if (c.includes('stable')) return 'stable';
-  if (c.includes('prediction')) return 'prediction';
-  if (c.includes('insurance')) return 'insurance';
-  if (c.includes('payment') || c.includes('card')) return 'payments';
-  if (c.includes('index')) return 'index';
-  if (c.includes('privacy')) return 'privacy';
-  if (c.includes('chain')) return 'chain';
-  if (c.includes('btc')) return 'btc';
-  if (c.includes('otc')) return 'otc';
-  if (c.includes('governance')) return 'governance';
-  if (c.includes('farm')) return 'farm';
-  return 'generic';
-}
-
-/** The family's core action: the one move that makes a wallet a real user of the protocol. */
-function coreAction(family: string, p: SnapshotProtocol, capital: number, chain: string): string {
-  const name = p.name;
-  switch (family) {
-    case 'dex': return `Swap about $${capital} of USDC for the pool's other asset on ${name} (${chain}), then add the pair as liquidity to its main pool and keep the position open.`;
-    case 'lending': return `Supply $${capital} of USDC to ${name} on ${chain} as collateral and keep the supply open so the wallet is a live lender.`;
-    case 'cdp': return `Deposit $${capital} of collateral into a ${name} vault on ${chain} and mint its stablecoin against it, keeping the vault safely above its liquidation line.`;
-    case 'perps': return `Deposit $${capital} of USDC as margin on ${name} and open one small position, so the wallet trades rather than only deposits.`;
-    case 'bridge': return `Bridge $${capital} of USDC from ${chain} to a second chain through ${name}, then use the bridged funds in an app on the far side.`;
-    case 'staking': return `Stake $${capital} of the chain's staking asset through ${name} on ${chain} and keep the staking receipt in the wallet.`;
-    case 'basis': return `Deposit $${capital} of USDC into a ${name} basis vault on ${chain} and keep the vault shares.`;
-    case 'vault': return `Deposit $${capital} of USDC into a ${name} vault on ${chain} and keep the vault shares in the wallet.`;
-    case 'rwa': return `Mint $${capital} of ${name}'s yield asset on ${chain} with USDC and hold the asset in the wallet.`;
-    case 'stable': return `Mint $${capital} of the stable asset through ${name} on ${chain}, then hold half and pool half against USDC.`;
-    case 'prediction': return `Fund $${capital} on ${name} and take a position in one liquid market, sized small enough to hold to settlement.`;
-    case 'insurance': return `Supply $${capital} of USDC to a ${name} underwriting pool on ${chain}, or buy a live cover if a pool is closed.`;
-    case 'payments': return `Load $${capital} onto ${name} and make real payments with it, the way a card or payments user would.`;
-    case 'index': return `Mint $${capital} of a ${name} index token on ${chain} and hold it in the wallet.`;
-    case 'privacy': return `Route $${capital} through ${name}'s private transfer flow on ${chain} and keep the received funds in the same wallet.`;
-    case 'chain': return `Bridge $${capital} of USDC onto ${name} and transact there weekly: swap, lend or pay inside its own apps so the wallet is a chain user.`;
-    case 'btc': return `Deposit $${capital} of a BTC-backed asset into ${name} on ${chain} and keep the position open.`;
-    case 'otc': return `Register on ${name} and complete one small OTC trade of about $${capital} so the wallet has settled history.`;
-    case 'governance': return `Deposit $${capital} into ${name}'s incentive market on ${chain} and keep the position that earns the incentives.`;
-    case 'farm': return `Open a $${capital} leveraged yield position on ${name} (${chain}) at its lowest leverage setting and keep it open.`;
-    default: return `Deposit $${capital} of USDC into ${name} on ${chain} and use its core product once, keeping the position open.`;
-  }
-}
-
-/** The family's second action: the follow-through that separates a farmer from a one-visit wallet. */
-function secondAction(family: string, p: SnapshotProtocol, capital: number, chain: string): string {
-  const name = p.name;
-  const half = Math.max(25, Math.round(capital / 2));
-  switch (family) {
-    case 'dex': return `Trade actively as well: make ten swaps of $25 to $100 across at least three pairs on ${name} over the first month, not one swap on one day.`;
-    case 'lending': return `Borrow about $${half} against the supply, hold the borrow for a week, then repay in full; repeat the cycle once a month so both sides of the market know the wallet.`;
-    case 'cdp': return `Use the minted stablecoin rather than selling it at once: pool it or lend it inside ${name}'s own ecosystem for at least two weeks.`;
-    case 'perps': return `Trade both directions over time: one small long and one small short in different weeks, each closed cleanly, so the record is trading and not a single bet.`;
-    case 'bridge': return `Bridge back a smaller amount, about $${half}, a week later, and vary the route or the destination chain once, so the history is not a single hop.`;
-    case 'staking': return `Put the staking receipt to work once: lend it or pool it in a venue ${name} itself lists, then unwind it back to the plain receipt.`;
-    case 'basis': return `Add a second, smaller deposit of about $${half} after the first month, so the position grows the way a real allocator's would.`;
-    case 'vault': return `Deposit into a second ${name} vault with a different strategy or risk setting, about $${half}, so the wallet is not in a single vault only.`;
-    case 'rwa': return `Hold through at least one full yield cycle of the asset, then top up by about $${half} rather than exiting at the first distribution.`;
-    case 'stable': return `Spend or transfer a small part of the stable asset to a second wallet you control, so it circulates instead of sitting minted and idle.`;
-    case 'prediction': return `Take positions in at least three different markets over the season, including one you hold to settlement and claim properly.`;
-    case 'insurance': return `Renew or extend the position once when its first term ends, so the cover or capital record spans more than one period.`;
-    case 'payments': return `Keep using it weekly: at least one real payment or top-up a week, in varied amounts, rather than one load and silence.`;
-    case 'index': return `Rebalance once with the index: add about $${half} after a month so the holding shows an ongoing allocation, not a single mint.`;
-    case 'privacy': return `Make a second private transfer of a different amount at least a week later, so the usage is a pattern and not a test.`;
-    case 'chain': return `Claim any chain-level rewards or faucet-style distributions ${name} offers its active wallets, and keep a small native balance for gas.`;
-    case 'btc': return `Top the position up by about $${half} after a month, so the deposit history is a pattern of use.`;
-    case 'otc': return `Complete a second trade in the opposite direction at least two weeks later, so the account reads as a counterparty, not a probe.`;
-    case 'governance': return `Vote in every live governance vote ${name} opens to position holders while the position runs, and keep a note of each vote.`;
-    case 'farm': return `Adjust the position once — add about $${half} of collateral or roll it to a neighbouring market — so it is managed, not abandoned.`;
-    default: return `Use ${name}'s second surface as well — its other market, vault or tool — with about $${half}, so the wallet is a user of the whole product.`;
-  }
-}
-
-/**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
- * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
- */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
-  const chain = chainOf(p);
-  const gas = gasFor(chain);
-  const capital = capitalFor(p);
-  const hold = holdDaysFor(age);
-  const family = familyOf(p);
-  const steps: FarmStep[] = [
-    {
-      text: `Open a fresh wallet for ${p.name} and fund it with the gas token of ${chain}; keep its seed phrase offline and never farm from an exchange account.`,
-      cost: `no fee to create, ${gas} to fund and make the first transaction`,
-      time: '5 minutes',
-    },
-    {
-      text: coreAction(family, p, capital, chain),
-      cost: `$${capital} of capital and ${gas}`,
-      time: '15 minutes to set up',
-    },
-    {
-      text: secondAction(family, p, capital, chain),
-      cost: `about $${Math.max(25, Math.round(capital / 2))} more capital and ${gas}`,
-      time: '20 minutes, then minutes a week',
-    },
-    {
-      text: `Repeat one qualifying action every week — a deposit, a swap, a borrow or a vote — so the wallet shows a history across many snapshots, not a single visit.`,
-      cost: 'about $2 of gas a week',
-      time: '10 minutes a week',
-    },
-  ];
-  if (p.chains.length >= 2) {
-    steps.push({
-      text: `Use ${p.name} on a second chain too (${p.chains[1]}): bridge a small amount over and repeat the core action there, since multi-chain users are the ones launches usually reward.`,
-      cost: `about $5 for the bridge plus ${gasFor(p.chains[1]!)}`,
-      time: '20 minutes once',
-    });
-  } else {
-    steps.push({
-      text: `Join ${p.name}'s governance forum and community calls, and vote or comment on live proposals so the wallet is known beyond its transactions.`,
-      cost: 'no fee',
-      time: '15 minutes a week',
-    });
-  }
-  steps.push({
-    text: `Hold every position for at least ${hold} days, then check ${p.name}'s own points or rewards page and claim only from the link it publishes; write the wallet, dates and transactions in a farm log.`,
-    cost: `the $${capital} stays in the positions; never pay anyone to claim`,
-    time: `${hold} days, then 10 minutes`,
-  });
-  return steps;
-}
-
-/** The live-token protocols, by market cap, for the dashboard's Live token view. */
-export function liveRows(snapshot: Snapshot): LiveRow[] {
-  return snapshot.protocols
-    .filter((p) => !isPreToken(p) && p.category !== 'CEX')
-    .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd)
-    .slice(0, LIVE_ROWS)
-    .map((p) => ({
-      slug: p.slug,
-      name: p.name,
-      category: p.category,
-      chains: p.chains,
-      tvl_usd: p.tvl_usd,
-      mcap_usd: p.mcap_usd,
-      change_7d: p.change_7d,
-    }));
-}
-
-/** The pre-token protocols the launch test sets aside, by TVL, for the dashboard's Set aside view. */
-export function asideRows(snapshot: Snapshot): AsideRow[] {
-  return snapshot.protocols
-    .filter((p) => isPreToken(p) && asideReason(p) !== null)
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
-    .slice(0, ASIDE_ROWS)
-    .map((p) => ({
-      slug: p.slug,
-      name: p.name,
-      category: p.category,
-      chains: p.chains,
-      tvl_usd: p.tvl_usd,
-      reason: asideReason(p)!,
-    }));
-}
-
-/** A board row's compact form for data.js. The peer multiple is full precision: the page recomputes with it. */
-export function radarRow(row: BoardRow, peerMultiple: number): RadarRow {
+function adjustments(p: Protocol, asOf: string, params: ModelParams): Adjustments {
+  const change = p.change_7d === null ? 0 : Math.max(-25, Math.min(25, p.change_7d));
+  const age = ageDays(p, asOf) ?? 365;
+  const chains = Math.max(1, p.chains.length);
   return {
-    rank: row.rank,
+    growth: params.growthWeight * (change / 100),
+    age: params.ageWeight * Math.log((age + 30) / 365),
+    breadth: params.breadthWeight * Math.log2(chains),
+  };
+}
+
+function predictLog(p: Protocol, asOf: string, fit: PeerFit, params: ModelParams, calibration: number): number {
+  const adj = adjustments(p, asOf, params);
+  return (
+    Math.log(fit.anchorTvl) +
+    params.tvlExponent * (Math.log(p.tvl_usd) - Math.log(fit.anchorTvl)) +
+    shrunkLogMultiple(fit, p.category, params.shrinkage) +
+    adj.growth +
+    adj.age +
+    adj.breadth +
+    calibration
+  );
+}
+
+function calibrate(train: Protocol[], asOf: string, fit: PeerFit, params: ModelParams): number {
+  return median(train.map((p) => Math.log(p.mcap_usd ?? 0) - predictLog(p, asOf, fit, params, 0)));
+}
+
+function heldOutRmse(halves: [Protocol[], Protocol[]], asOf: string, params: ModelParams): number {
+  let total = 0;
+  for (const [train, test] of [halves, [halves[1], halves[0]]] as [Protocol[], Protocol[]][]) {
+    const fit = fitPeers(train);
+    const calibration = calibrate(train, asOf, fit, params);
+    let squared = 0;
+    for (const p of test) {
+      const err = predictLog(p, asOf, fit, params, calibration) - Math.log(p.mcap_usd ?? 0);
+      squared += err * err;
+    }
+    total += Math.sqrt(squared / test.length);
+  }
+  return total / 2;
+}
+
+function splitParity(slug: string): number {
+  return parseInt(createHash('sha256').update(slug).digest('hex').slice(0, 8), 16) % 2;
+}
+
+const PARAM_GRID: ModelParams[] = [];
+for (const shrinkage of [0, 2, 4, 8, 16, 32]) {
+  for (const tvlExponent of [0.7, 0.8, 0.9, 1.0]) {
+    for (const growthWeight of [0.2, 0.5]) {
+      for (const ageWeight of [0.03, 0.08]) {
+        for (const breadthWeight of [0, 0.03]) {
+          PARAM_GRID.push({ shrinkage, tvlExponent, growthWeight, ageWeight, breadthWeight });
+        }
+      }
+    }
+  }
+}
+
+const BASELINE_PARAMS: ModelParams = {
+  shrinkage: 0,
+  tvlExponent: 1,
+  growthWeight: 0,
+  ageWeight: 0,
+  breadthWeight: 0,
+};
+
+export function buildBoard(snapshot: Snapshot): BuiltBoard {
+  const asOf = snapshot.as_of;
+  const watchlist = new Set(snapshot.watchlist);
+  const traded = snapshot.protocols.filter(
+    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0,
+  );
+  const halves: [Protocol[], Protocol[]] = [[], []];
+  for (const p of traded) halves[splitParity(p.slug)]?.push(p);
+
+  let params = PARAM_GRID[0] as ModelParams;
+  let bestRmse = Number.POSITIVE_INFINITY;
+  for (const candidate of PARAM_GRID) {
+    const rmse = heldOutRmse(halves, asOf, candidate);
+    if (rmse < bestRmse) {
+      bestRmse = rmse;
+      params = candidate;
+    }
+  }
+  const baselineRmse = heldOutRmse(halves, asOf, BASELINE_PARAMS);
+
+  const fit = fitPeers(traded);
+  const calibration = calibrate(traded, asOf, fit, params);
+  const marketMultiple = Math.exp(fit.marketLogMultiple);
+
+  let records = 0;
+  let screened = 0;
+  const screenedReasons: Record<string, number> = {};
+  const candidates: Protocol[] = [];
+  for (const p of snapshot.protocols) {
+    if (recordsToken(p)) {
+      records += 1;
+      continue;
+    }
+    const reason = screenReason(p);
+    if (reason !== null) {
+      screened += 1;
+      screenedReasons[reason] = (screenedReasons[reason] ?? 0) + 1;
+      continue;
+    }
+    candidates.push(p);
+  }
+
+  const valued = candidates.map((p) => {
+    const stat = fit.categories.get(p.category ?? '(none)');
+    const adj = adjustments(p, asOf, params);
+    const value = Math.exp(predictLog(p, asOf, fit, params, calibration));
+    const evidence: RowEvidence = {
+      peerCount: stat?.count ?? 0,
+      peerMultiple: roundTo(Math.exp(shrunkLogMultiple(fit, p.category, params.shrinkage)), 4),
+      categoryMedianMultiple: stat === undefined ? null : roundTo(Math.exp(stat.logMultiple), 4),
+      marketMultiple: roundTo(marketMultiple, 4),
+      tvlUsd: p.tvl_usd,
+      change7d: p.change_7d,
+      ageDays: ageDays(p, asOf),
+      chainsCount: p.chains.length,
+      growthAdj: roundTo(Math.exp(adj.growth), 4),
+      ageAdj: roundTo(Math.exp(adj.age), 4),
+      breadthAdj: roundTo(Math.exp(adj.breadth), 4),
+      onWatchlist: watchlist.has(p.slug),
+    };
+    return { protocol: p, value, evidence };
+  });
+  valued.sort((a, b) => b.value - a.value || (a.protocol.slug < b.protocol.slug ? -1 : 1));
+
+  const selected = valued.slice(0, BOARD_TARGET);
+  const selectedSlugs = new Set(selected.map((entry) => entry.protocol.slug));
+  for (const entry of valued) {
+    if (!watchlist.has(entry.protocol.slug) || selectedSlugs.has(entry.protocol.slug)) continue;
+    for (let i = selected.length - 1; i >= 0; i -= 1) {
+      const current = selected[i];
+      if (current !== undefined && !watchlist.has(current.protocol.slug)) {
+        selectedSlugs.delete(current.protocol.slug);
+        selected[i] = entry;
+        selectedSlugs.add(entry.protocol.slug);
+        break;
+      }
+    }
+  }
+  selected.sort((a, b) => b.value - a.value || (a.protocol.slug < b.protocol.slug ? -1 : 1));
+
+  const dashboardRows: DashboardRow[] = [];
+  let previousValue = VALUE_CAP;
+  selected.forEach((entry, index) => {
+    const rank = index + 1;
+    let implied = Math.round(entry.value);
+    if (implied > previousValue) implied = previousValue;
+    if (implied < 1) implied = 1;
+    previousValue = implied;
+    dashboardRows.push({
+      slug: entry.protocol.slug,
+      name: entry.protocol.name,
+      rank,
+      implied_value_usd: implied,
+      farm_steps: farmStepsFor(entry.protocol, rank),
+      category: entry.protocol.category ?? '(none)',
+      chains: [...entry.protocol.chains],
+      evidence: entry.evidence,
+    });
+  });
+
+  const rows: BoardRow[] = dashboardRows.map((row) => ({
     slug: row.slug,
     name: row.name,
-    category: row.category,
-    chains: row.chains,
-    tvl_usd: row.tvl_usd,
-    change_7d: row.change_7d,
-    listed_at: row.listed_at,
-    age_days: row.age_days,
-    watchlist: row.watchlist,
-    peer_multiple: peerMultiple,
-    peer_count: row.model.peer_count,
-    momentum_multiplier: row.model.momentum_multiplier,
-    age_multiplier: row.model.age_multiplier,
-    breadth_multiplier: row.model.breadth_multiplier,
+    rank: row.rank,
     implied_value_usd: row.implied_value_usd,
+    farm_steps: row.farm_steps,
+  }));
+
+  const meta: ModelMeta = {
+    asOf,
+    floorUsd: snapshot.floor_usd,
+    protocolsTotal: snapshot.protocols.length,
+    recordsToken: records,
+    noTokenRecorded: snapshot.protocols.length - records,
+    screenedOut: screened,
+    screenedReasons,
+    candidates: candidates.length,
+    ranked: rows.length,
+    belowCutoff: candidates.length - rows.length,
+    watchlistTotal: snapshot.watchlist.length,
+    watchlistCovered: rows.filter((row) => watchlist.has(row.slug)).length,
+    tradedPeers: traded.length,
+    params,
+    heldOutRmse: roundTo(bestRmse, 4),
+    baselineRmse: roundTo(baselineRmse, 4),
+    marketMultiple: roundTo(marketMultiple, 4),
+    anchorTvlUsd: Math.round(fit.anchorTvl),
+    calibration: roundTo(calibration, 4),
+    splitSizes: [halves[0].length, halves[1].length],
   };
+  return { rows, dashboardRows, meta };
 }
 
-/** Everything the dashboard renders, from the snapshot. */
-export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const board = buildBoard(snapshot, model);
-  const table = peerTable(snapshot, model);
-  const live = liveRows(snapshot);
-  const aside = asideRows(snapshot);
-  const watchlist = new Set(snapshot.watchlist);
-  const early = board.filter((r) => !watchlist.has(r.slug)).length;
-  // The peer evidence for every category the board names, in name order.
-  const named = new Set<string>();
-  for (const r of board) named.add(r.category ?? '');
-  const peers: PeerStat[] = [...named]
-    .sort()
-    .map((category) => table.byCategory.get(category) ?? { category, peers: 0, median: null, multiple: table.globalMultiple });
-  const radar: RadarData = {
-    as_of: snapshot.as_of,
-    source: snapshot.source,
-    floor_usd: snapshot.floor_usd,
-    model,
-    model_version: MODEL_VERSION,
-    global_multiple: table.globalMultiple,
-    global_peers: table.globalPeers,
-    peers,
-    watchlist_size: snapshot.watchlist.length,
-    board_size: board.length,
-    early_size: early,
-    live_size: live.length,
-    aside_size: snapshot.protocols.filter((p) => isPreToken(p) && asideReason(p) !== null).length,
-    rows: board.map((row) => radarRow(row, peerStatFor(table, row.category).multiple)),
-    live,
-    aside,
-  };
-  return { board, radar };
+// ------------------------------------------------------------- farm plans
+
+function gasCost(chain: string): string {
+  if (chain === 'Ethereum') return '$3-$15 of gas';
+  if (chain === 'Bitcoin') return '$2-$8 of network fees';
+  if (chain === 'Solana') return '$0.01-$0.05 of fees';
+  if (chain === 'Tron') return '$0.10-$1 of energy';
+  if (chain === 'Bittensor') return '$0.05-$0.50 of fees';
+  return '$0.05-$0.50 of gas';
 }
 
-/** The snapshot out of a file's text, refused unless it is the shape the model scores. */
-export function parseSnapshot(text: string): Snapshot {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    throw new SnapshotError('snapshot.json is not JSON');
+function capitalBand(tvlUsd: number): string {
+  if (tvlUsd >= 500_000_000) return '$1,000-$5,000';
+  if (tvlUsd >= 100_000_000) return '$500-$2,500';
+  if (tvlUsd >= 25_000_000) return '$250-$1,000';
+  return '$100-$500';
+}
+
+function variantIndex(slug: string, variants: number): number {
+  return parseInt(createHash('sha256').update(slug).digest('hex').slice(0, 6), 16) % variants;
+}
+
+const TOP_PLANS: Record<string, string[]> = {
+  'steakhouse-financial': [
+    'Deposit USDC into a Steakhouse-curated lending vault on Base and leave it through at least two curator reallocations so the wallet builds a depositor history. Cost: $1,000-$5,000 of capital plus $0.05-$0.50 of gas. Time: 10 minutes to deposit, then hold 6-10 weeks.',
+    'Repeat the same vault deposit on Ethereum with a smaller tranche, since Steakhouse curates across both chains and multi-chain depositors are the easiest cohort to reward later. Cost: $500-$2,000 plus $3-$15 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Add a third position on Arbitrum or Polygon and keep all three vault shares in one wallet rather than splitting across wallets. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Withdraw and redeposit once after a month to show the wallet is an active user, not a one-shot depositor. Cost: $0.05-$0.50 of gas per move. Time: 5 minutes per move, spread over 8 weeks.',
+  ],
+  'sentora-curator': [
+    'Supply stablecoins to a Sentora-curated vault on Ethereum, its largest deployment chain, and keep the position through a full allocation cycle. Cost: $1,000-$5,000 plus $3-$15 of gas. Time: 10 minutes to enter, hold 6-10 weeks.',
+    'Open a second, smaller position on Ink so the wallet appears in both of Sentora\u2019s main EVM deployments. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Add a Solana-side position if a Sentora vault is live there, bridging only the amount you intend to keep deposited. Cost: $250-$1,000 plus $0.01-$0.05 of fees. Time: 15 minutes including the bridge, hold 6 weeks.',
+    'Rebalance once mid-way: exit part of the Ethereum position and redeposit it, keeping the wallet active across the whole window. Cost: $3-$15 of gas. Time: 10 minutes, once at week 3-4.',
+  ],
+  gauntlet: [
+    'Deposit into a Gauntlet-curated vault on Base, where its risk-managed lending vaults concentrate, and hold through several parameter updates. Cost: $1,000-$5,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Mirror the position on Arbitrum with a second tranche so the wallet is present in two Gauntlet deployments at once. Cost: $500-$2,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Use a Gauntlet-managed vault on Ethereum for a third, smaller deposit to cover its longest-running deployment. Cost: $250-$1,000 plus $3-$15 of gas. Time: 10 minutes, hold 6 weeks.',
+    'Top up the Base position once after a month instead of opening new wallets, deepening one recognisable depositor record. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 5 minutes, once at week 4.',
+  ],
+  veda: [
+    'Deposit into a Veda vault on Ethereum and hold the vault shares rather than trading them, so the wallet reads as a steady allocator user. Cost: $1,000-$5,000 plus $3-$15 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Add a second Veda vault position on Base or Arbitrum, choosing a different strategy so the wallet is not tied to a single vault. Cost: $500-$2,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Bridge a small tranche to Plasma or Monad and deposit there if a Veda vault is live, widening the chain footprint Veda already spans. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 15 minutes, hold 6 weeks.',
+    'Redeem and redeposit a slice after a month to keep the wallet\u2019s activity current without leaving the ecosystem. Cost: $3-$15 of gas on Ethereum. Time: 10 minutes, once at week 4.',
+  ],
+  usdd: [
+    'Mint USDD against collateral on Tron, its home chain, and keep the collateral ratio comfortably above liquidation through a full market swing. Cost: $500-$2,500 of collateral plus $0.10-$1 of energy. Time: 15 minutes to set up, hold 6-10 weeks.',
+    'Hold a working balance of USDD on Ethereum and use it in one lending or swap venue there so the wallet is an active USDD user off Tron too. Cost: $250-$1,000 plus $3-$15 of gas. Time: 10 minutes, hold 6 weeks.',
+    'Repeat a smaller mint on Binance Chain to cover the third chain USDD circulates on. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6 weeks.',
+    'Repay part of the Tron position and re-mint it a week later, showing ongoing CDP usage rather than a single mint. Cost: $0.10-$1 of energy per move. Time: 10 minutes, twice over 8 weeks.',
+  ],
+  'nonce-capital': [
+    'Deposit into a Nonce Capital curated vault on Ethereum and stay through at least one full rebalance, since the protocol is young and early depositors are scarce. Cost: $500-$2,500 plus $3-$15 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Add the Optimism deployment with a second tranche so the wallet covers both chains Nonce operates on. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Increase the Ethereum position once after two weeks, building a rising balance history instead of a flat one. Cost: $250-$1,000 plus $3-$15 of gas. Time: 5 minutes, once at week 2-3.',
+    'Keep both positions untouched through week 8, then withdraw and redeposit the Optimism tranche to refresh activity. Cost: $0.05-$0.50 of gas. Time: 10 minutes, once at week 8.',
+  ],
+  upshift: [
+    'Deposit into an Upshift vault on Ethereum, its deepest deployment, and hold through a strategy rotation. Cost: $1,000-$5,000 plus $3-$15 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Open a second Upshift position on Base or Avalanche with a different vault so the wallet spans two of its many chains. Cost: $500-$2,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Add a Solana-side Upshift deposit, bridging only the intended amount, to cover its non-EVM footprint. Cost: $250-$1,000 plus $0.01-$0.05 of fees. Time: 15 minutes, hold 6 weeks.',
+    'Top up the original Ethereum vault once mid-window, keeping one wallet\u2019s history deep rather than broad and thin. Cost: $250-$1,000 plus $3-$15 of gas. Time: 5 minutes, once at week 4.',
+  ],
+  'polymarket-international': [
+    'Fund a Polygon wallet and trade several Polymarket International markets with real size, holding at least one position to resolution instead of only flipping. Cost: $250-$1,000 of trading capital plus $0.05-$0.50 of gas. Time: 20 minutes to start, trade over 4-8 weeks.',
+    'Provide liquidity on a liquid market by posting two-sided orders and leaving them working for days, the activity prediction markets reward most. Cost: $500-$2,000 of capital. Time: 15 minutes to place, maintain over 4 weeks.',
+    'Trade across at least three market categories (politics, sports, crypto) so the wallet is a general user, not a single-market account. Cost: $100-$500 per market. Time: 10 minutes per market, spread over 6 weeks.',
+    'Keep a residual USDC balance and one open position at all times during the window so the account never reads as dormant. Cost: $50-$200 left working. Time: 5 minutes of upkeep weekly for 8 weeks.',
+  ],
+  'bittensor-dtao': [
+    'Stake TAO into a Bittensor subnet through dTAO, choosing an established subnet, and hold the alpha position rather than trading it daily. Cost: $500-$2,500 of TAO plus $0.05-$0.50 of fees. Time: 20 minutes to set up, hold 6-10 weeks.',
+    'Stake into a second subnet with a smaller amount so the wallet is present in more than one subnet economy. Cost: $250-$1,000 of TAO plus $0.05-$0.50 of fees. Time: 10 minutes, hold 6-10 weeks.',
+    'Rebalance once between subnets after a month, keeping total stake steady while showing active management. Cost: $0.05-$0.50 of fees per move. Time: 10 minutes, once at week 4.',
+    'Leave both stakes in place through week 8; dTAO positions are young, so an early, steady staker stands out. Cost: no further capital. Time: 5 minutes of checks weekly for 8 weeks.',
+  ],
+  rockawayx: [
+    'Deposit into a RockawayX-curated vault on Ethereum and hold through a curator rebalance. Cost: $500-$2,500 plus $3-$15 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Add a Base or Sei deployment with a second tranche, covering the chains where RockawayX vaults are newest. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Open a Solana-side position if a RockawayX vault is live there, keeping the same wallet identity across ecosystems where possible. Cost: $250-$1,000 plus $0.01-$0.05 of fees. Time: 15 minutes, hold 6 weeks.',
+    'Top up the Ethereum vault once after a month rather than scattering into new wallets. Cost: $250-$1,000 plus $3-$15 of gas. Time: 5 minutes, once at week 4.',
+  ],
+  onre: [
+    'Buy and hold OnRe\u2019s reinsurance-backed RWA token on Solana, keeping it in the same wallet through a full yield cycle. Cost: $500-$2,500 plus $0.01-$0.05 of fees. Time: 15 minutes including any eligibility checks, hold 6-10 weeks.',
+    'Add a second tranche a month later so the wallet shows repeat buying, not a single purchase. Cost: $250-$1,000 plus $0.01-$0.05 of fees. Time: 10 minutes, once at week 4.',
+    'Use the held token as collateral or in a Solana lending venue if supported, adding a second on-chain footprint. Cost: $0.01-$0.05 of fees. Time: 10 minutes, hold 4-6 weeks.',
+    'Keep the position through week 8 without selling into strength; RWA holders who stay are the natural reward cohort. Cost: no further capital. Time: 5 minutes of checks weekly for 8 weeks.',
+  ],
+  'bitfi-basis': [
+    'Open a delta-neutral basis position through BitFi on Binance Chain: long spot, short the matching perpetual, sized so funding is the return. Cost: $500-$2,500 of margin plus $0.05-$0.50 of gas. Time: 20 minutes to set up, hold 4-8 weeks.',
+    'Repeat a smaller basis position on Ethereum or Base so the wallet is active in two BitFi deployments. Cost: $250-$1,000 plus $3-$15 of gas on Ethereum. Time: 15 minutes, hold 4-8 weeks.',
+    'Rebalance the hedge once when funding flips sign instead of closing, showing sustained basis usage. Cost: $0.05-$0.50 of gas per adjustment. Time: 10 minutes, once or twice over 8 weeks.',
+    'Close and reopen the Binance Chain position after a month to refresh the activity record while keeping the same wallet. Cost: $0.05-$0.50 of gas. Time: 10 minutes, once at week 4.',
+  ],
+  'cian-yield-layer': [
+    'Deposit into a CIAN yield vault on Ethereum and let the strategy run through at least one reallocation cycle. Cost: $500-$2,500 plus $3-$15 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Add a second CIAN position on Arbitrum or Base with a different strategy so the wallet is not tied to one vault. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Use the Mantle deployment for a third, smaller deposit, covering CIAN\u2019s widest chain spread. Cost: $100-$500 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6 weeks.',
+    'Withdraw and redeposit the Ethereum tranche once mid-window to keep the wallet\u2019s record current. Cost: $3-$15 of gas. Time: 10 minutes, once at week 4.',
+  ],
+  hyperithm: [
+    'Deposit into a Hyperithm-curated vault on Ethereum and hold through a full allocation cycle. Cost: $500-$2,500 plus $3-$15 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Add an Arbitrum or Monad tranche so the wallet appears in two Hyperithm deployments. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Open a Solana-side position if a Hyperithm vault is live there, bridging only the deposit amount. Cost: $250-$1,000 plus $0.01-$0.05 of fees. Time: 15 minutes, hold 6 weeks.',
+    'Top up the first vault once after a month, deepening a single depositor history. Cost: $250-$1,000 plus $3-$15 of gas. Time: 5 minutes, once at week 4.',
+  ],
+  opentrade: [
+    'Allocate to an OpenTrade RWA vault on Ethereum, completing any eligibility steps, and hold through a full yield period. Cost: $500-$2,500 plus $3-$15 of gas. Time: 20 minutes including checks, hold 6-10 weeks.',
+    'Add an Avalanche tranche so the wallet covers two of OpenTrade\u2019s three chains. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Bridge a smaller amount to Plume Mainnet and deposit there, completing the chain set OpenTrade operates on. Cost: $100-$500 plus $0.05-$0.50 of gas. Time: 15 minutes, hold 6 weeks.',
+    'Add a second Ethereum deposit a month in, showing repeat allocation rather than a one-off. Cost: $250-$1,000 plus $3-$15 of gas. Time: 10 minutes, once at week 4.',
+  ],
+  'defi-saver-asset-management': [
+    'Open a managed CDP position through DeFi Saver on Ethereum with automated protection enabled, and keep it open through a volatility episode. Cost: $500-$2,500 of collateral plus $3-$15 of gas. Time: 20 minutes to configure, hold 6-10 weeks.',
+    'Mirror a smaller managed position on Arbitrum or Base so the wallet uses DeFi Saver automation on two chains. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 15 minutes, hold 6-10 weeks.',
+    'Adjust the automation once (collateral ratio or repayment trigger) instead of closing, showing active position management. Cost: $3-$15 of gas on Ethereum. Time: 10 minutes, once at week 3-4.',
+    'Keep both positions open through week 8; a long-lived automated CDP is the clearest usage signal DeFi Saver can reward. Cost: no further capital. Time: 5 minutes of checks weekly for 8 weeks.',
+  ],
+  'k3-capital': [
+    'Deposit into a K3 Capital curated vault on Ethereum and stay through at least one rebalance. Cost: $500-$2,500 plus $3-$15 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Add an Arbitrum or Base tranche, covering K3\u2019s main L2 deployments. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Open a Monad-side position if a K3 vault is live there, since K3 lists Monad among its chains. Cost: $100-$500 plus $0.05-$0.50 of gas. Time: 15 minutes, hold 6 weeks.',
+    'Top up the Ethereum vault once mid-window, building one deep depositor record. Cost: $250-$1,000 plus $3-$15 of gas. Time: 5 minutes, once at week 4.',
+  ],
+  'plume-vaults': [
+    'Deposit into a Plume Vault on Plume Mainnet, its home chain, and hold through a full RWA yield cycle. Cost: $500-$2,500 plus $0.05-$0.50 of gas. Time: 15 minutes including the bridge, hold 6-10 weeks.',
+    'Add an Ethereum-side Plume position so the wallet is present where Plume assets also circulate. Cost: $250-$1,000 plus $3-$15 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Open a Solana tranche if a Plume vault is live there, bridging only the intended amount. Cost: $100-$500 plus $0.01-$0.05 of fees. Time: 15 minutes, hold 6 weeks.',
+    'Add a second Plume Mainnet deposit after a month, showing repeat allocation on the home chain. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 10 minutes, once at week 4.',
+  ],
+  symbiotic: [
+    'Restake collateral into a Symbiotic vault on Ethereum and delegate it to an operator, keeping the position through an operator set change. Cost: $500-$2,500 plus $3-$15 of gas. Time: 15 minutes, hold 6-10 weeks.',
+    'Restake a second collateral type in a separate vault so the wallet is not tied to a single asset or operator. Cost: $250-$1,000 plus $3-$15 of gas. Time: 10 minutes, hold 6-10 weeks.',
+    'Redelegate part of the first stake to a different operator after a month, showing active participation in the collateral market. Cost: $3-$15 of gas. Time: 10 minutes, once at week 4.',
+    'Keep both stakes in place through week 8; Symbiotic has run tokenless since 2024, so a steady restaker is exactly the cohort a launch would reward. Cost: no further capital. Time: 5 minutes of checks weekly for 8 weeks.',
+  ],
+  'hive-protocol': [
+    'Bridge BTC to BSquared and use a Hive Protocol position there, keeping funds on the chain rather than bridging straight back. Cost: $500-$2,500 of BTC plus $2-$8 of network fees. Time: 30 minutes including the bridge, hold 6-10 weeks.',
+    'Add a second Hive position or top up the first after two weeks, building a rising balance on BSquared. Cost: $250-$1,000 plus $0.05-$0.50 of gas. Time: 10 minutes, once at week 2-3.',
+    'Make a small number of additional BSquared transactions from the same wallet (a swap or transfer) so the wallet reads as a chain user, not a parked bridge. Cost: $0.05-$0.50 of gas per transaction. Time: 5 minutes each, weekly for 6 weeks.',
+    'Keep the position through week 8 before considering an exit; Hive has run since 2024 with no token recorded, so duration is the signal. Cost: no further capital. Time: 5 minutes of checks weekly for 8 weeks.',
+  ],
+};
+
+interface CategoryPlan {
+  open: string[];
+  deepen: string[];
+  sustain: string[];
+}
+
+const CATEGORY_PLANS: Record<string, CategoryPlan> = {
+  'Risk Curators': {
+    open: ['Deposit stablecoins into a {name}-curated lending vault on {chain} and hold through a curator reallocation', 'Supply USDC to a {name} vault on {chain}, keeping the vault shares in one wallet'],
+    deepen: ['Add a second {name} vault position on {chain2} so the wallet spans two deployments', 'Top up the {chain} vault once after a month, deepening one depositor record'],
+    sustain: ['Withdraw and redeposit a slice mid-window to keep the wallet active', 'Keep the position through week 8 without chasing yield elsewhere'],
+  },
+  'Onchain Capital Allocator': {
+    open: ['Deposit into a {name} allocator vault on {chain} and hold the shares through a strategy rotation', 'Allocate to a {name} vault on {chain}, choosing its largest strategy'],
+    deepen: ['Open a second {name} vault on {chain2} with a different strategy', 'Increase the {chain} allocation once after two weeks'],
+    sustain: ['Redeem and redeposit part of the position mid-window', 'Hold through week 8 so the wallet reads as a steady allocator user'],
+  },
+  RWA: {
+    open: ['Buy and hold {name} RWA exposure on {chain}, completing any eligibility checks first', 'Allocate to a {name} tokenized-asset vault on {chain} for a full yield cycle'],
+    deepen: ['Add a second tranche a month later, showing repeat allocation', 'Use the held asset in a {chain} lending venue if supported'],
+    sustain: ['Keep the position through week 8 rather than selling into strength', 'Add a small {chain2} tranche if {name} operates there'],
+  },
+  Lending: {
+    open: ['Supply collateral to {name} on {chain} and borrow a small amount against it', 'Open a {name} lending position on {chain}, supplying first and borrowing second'],
+    deepen: ['Repay and re-borrow once so the wallet shows ongoing credit usage', 'Supply a second collateral asset on {chain}'],
+    sustain: ['Keep the loan open through week 8 with a safe collateral ratio', 'Top up collateral once mid-window instead of closing'],
+  },
+  Dexs: {
+    open: ['Provide liquidity to a main {name} pool on {chain} and leave the LP position working', 'Swap through {name} on {chain} weekly with real size, then add liquidity'],
+    deepen: ['Add liquidity to a second {name} pool with a different pair', 'Increase the {chain} LP position once after a month'],
+    sustain: ['Keep the LP position through week 8, collecting fees rather than flipping', 'Make a few swaps on {chain2} if {name} operates there'],
+  },
+  Yield: {
+    open: ['Deposit into a {name} yield strategy on {chain} and let it compound', 'Allocate to {name} on {chain}, choosing its flagship yield vault'],
+    deepen: ['Add a second {name} strategy on {chain2}', 'Top up the {chain} position once after two weeks'],
+    sustain: ['Withdraw and redeposit a slice mid-window to refresh activity', 'Hold through week 8 so the wallet is a steady yield user'],
+  },
+  'Yield Aggregator': {
+    open: ['Deposit into a {name} aggregator vault on {chain} and let it auto-compound', 'Route a stablecoin position through {name} on {chain}'],
+    deepen: ['Add a second {name} vault on {chain2}', 'Increase the {chain} deposit once mid-window'],
+    sustain: ['Redeem and redeposit part of the position once', 'Keep the vault shares through week 8'],
+  },
+  CDP: {
+    open: ['Mint {name} stablecoin against collateral on {chain} with a conservative ratio', 'Open a {name} CDP on {chain} and hold the minted stablecoin'],
+    deepen: ['Use the minted stablecoin in one {chain} venue so the wallet is an active user', 'Repay part of the position and re-mint it a week later'],
+    sustain: ['Keep the CDP open through week 8, topping up collateral if needed', 'Add a smaller CDP on {chain2} if {name} operates there'],
+  },
+  Derivatives: {
+    open: ['Trade {name} perpetuals on {chain} with small, regular size rather than one large bet', 'Open a {name} margin account on {chain} and trade weekly'],
+    deepen: ['Provide liquidity or margin to a {name} pool if offered', 'Trade a second market so the wallet is a general user'],
+    sustain: ['Keep trading weekly through week 8 with consistent size', 'Leave a working margin balance in place between trades'],
+  },
+  'Basis Trading': {
+    open: ['Open a delta-neutral basis position through {name} on {chain}', 'Fund a {name} basis trade on {chain}, long spot against a short perpetual'],
+    deepen: ['Rebalance the hedge once when funding flips instead of closing', 'Add a smaller basis position on {chain2}'],
+    sustain: ['Close and reopen the position after a month to refresh activity', 'Hold the hedge through week 8, collecting funding'],
+  },
+  Chain: {
+    open: ['Bridge funds to {chain} and use {name} natively, keeping funds on-chain', 'Open a {name} position on {chain} and transact from the same wallet weekly'],
+    deepen: ['Top up the {chain} position once after two weeks', 'Make a few small {chain} transactions so the wallet reads as a chain user'],
+    sustain: ['Keep funds on {chain} through week 8 rather than bridging straight back', 'Add a second {name} position on {chain}'],
+  },
+  'Prediction Market': {
+    open: ['Trade several {name} markets on {chain}, holding at least one position to resolution', 'Fund a {chain} wallet and trade {name} markets weekly'],
+    deepen: ['Post two-sided liquidity on a liquid {name} market', 'Trade across three market categories so the wallet is a general user'],
+    sustain: ['Keep one open position and a working balance through week 8', 'Trade a fresh market each week rather than going dormant'],
+  },
+  Restaking: {
+    open: ['Restake collateral through {name} on {chain} and delegate to an operator', 'Deposit into a {name} restaking vault on {chain}'],
+    deepen: ['Restake a second collateral type in a separate vault', 'Redelegate part of the stake after a month'],
+    sustain: ['Keep the stake through week 8, including an operator set change', 'Top up the stake once mid-window'],
+  },
+  'Collateral Markets': {
+    open: ['Deposit collateral into a {name} vault on {chain} and delegate it', 'Restake through {name} on {chain}, choosing an established operator'],
+    deepen: ['Add a second collateral type so the wallet is not tied to one asset', 'Redelegate part of the position after a month'],
+    sustain: ['Hold through week 8 without withdrawing', 'Increase the deposit once mid-window'],
+  },
+  Payments: {
+    open: ['Use {name} on {chain} for real payments, opening and funding a channel or balance', 'Route regular small payments through {name} on {chain}'],
+    deepen: ['Add liquidity or a second channel so the wallet is a repeat user', 'Make payments weekly rather than once'],
+    sustain: ['Keep a working balance through week 8', 'Add a second {name} position on {chain}'],
+  },
+};
+
+const DEFAULT_PLAN: CategoryPlan = {
+  open: ['Use the core {name} product on {chain} with a real position and hold it', 'Open a {name} position on {chain}, sized to keep for weeks'],
+  deepen: ['Add a second {name} position on {chain2}', 'Top up the {chain} position once after a month'],
+  sustain: ['Withdraw and redeposit a slice mid-window to stay active', 'Keep the position through week 8'],
+};
+
+function fill(template: string, p: Protocol): string {
+  const chain = p.chains[0] ?? 'its home chain';
+  const chain2 = p.chains[1] ?? chain;
+  return template.replaceAll('{name}', p.name).replaceAll('{chain2}', chain2).replaceAll('{chain}', chain);
+}
+
+export function farmStepsFor(p: Protocol, rank: number): string[] {
+  if (rank <= 20) {
+    const specific = TOP_PLANS[p.slug];
+    if (specific !== undefined) return [...specific];
   }
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new SnapshotError('snapshot.json is not a JSON object');
-  const o = raw as Record<string, unknown>;
-  if (typeof o.as_of !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(o.as_of)) throw new SnapshotError('snapshot.json has no as_of date');
-  if (typeof o.source !== 'string') throw new SnapshotError('snapshot.json has no source');
-  if (typeof o.floor_usd !== 'number' || !Number.isSafeInteger(o.floor_usd) || o.floor_usd <= 0) throw new SnapshotError('snapshot.json has no floor_usd');
-  if (!Array.isArray(o.protocols)) throw new SnapshotError('snapshot.json has no protocols array');
-  if (!Array.isArray(o.watchlist) || o.watchlist.some((s) => typeof s !== 'string')) throw new SnapshotError('snapshot.json has no watchlist of slugs');
-  const protocols = o.protocols.map((v, i) => {
-    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new SnapshotError(`snapshot.json's protocol ${i} is not an object`);
-    const p = v as Record<string, unknown>;
-    if (typeof p.slug !== 'string' || typeof p.name !== 'string' || typeof p.tvl_usd !== 'number' || !Number.isFinite(p.tvl_usd)) {
-      throw new SnapshotError(`snapshot.json's protocol ${i} lacks a slug, a name or a TVL`);
-    }
-    return {
-      slug: p.slug,
-      name: p.name,
-      category: typeof p.category === 'string' ? p.category : null,
-      chains: Array.isArray(p.chains) ? p.chains.filter((c): c is string => typeof c === 'string') : [],
-      tvl_usd: p.tvl_usd,
-      change_7d: typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : null,
-      mcap_usd: typeof p.mcap_usd === 'number' && Number.isFinite(p.mcap_usd) ? p.mcap_usd : null,
-      listed_at: typeof p.listed_at === 'string' ? p.listed_at : null,
-      gecko_id: typeof p.gecko_id === 'string' ? p.gecko_id : null,
-      symbol: typeof p.symbol === 'string' ? p.symbol : null,
-    };
-  });
-  return {
-    as_of: o.as_of,
-    source: o.source,
-    floor_usd: o.floor_usd,
-    protocols,
-    watchlist: o.watchlist as string[],
-  };
-}
-
-/** Why a board is not one the gate will take, or null: coverage, ranks, order, one shared implied value, and farm steps. */
-export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null {
-  const slugs = new Set(board.map((r) => r.slug));
-  const missing = snapshot.watchlist.filter((s) => !slugs.has(s));
-  if (missing.length > 0) return `the board misses ${missing.length} watchlist slug${missing.length === 1 ? '' : 's'}: ${missing.slice(0, 5).join(', ')}`;
-  const ranks = board.map((r) => r.rank).sort((a, b) => a - b);
-  for (let i = 0; i < ranks.length; i++) if (ranks[i] !== i + 1) return `rank ${i + 1} is ${ranks[i]}`;
-  for (let i = 1; i < board.length; i++) if (board[i]!.implied_value_usd > board[i - 1]!.implied_value_usd) return `row ${i + 1} outranks row ${i} on implied value`;
-  if (board.length >= 2 && board[0]!.implied_value_usd === board[board.length - 1]!.implied_value_usd) {
-    return `all ${board.length} rows share the same implied value $${board[0]!.implied_value_usd}: a board that ranks nothing by value is not a ranking`;
+  const plan = CATEGORY_PLANS[p.category ?? ''] ?? DEFAULT_PLAN;
+  const capital = capitalBand(p.tvl_usd);
+  const chain = p.chains[0] ?? 'its home chain';
+  const pick = (list: string[]): string => list[variantIndex(p.slug + list[0], list.length)] as string;
+  const steps = [
+    `${fill(pick(plan.open), p)}. Cost: ${capital} of capital plus ${gasCost(chain)}. Time: 10-15 minutes to set up, then hold 6-10 weeks.`,
+    `${fill(pick(plan.deepen), p)}. Cost: $100-$1,000 plus ${gasCost(p.chains[1] ?? chain)}. Time: 10 minutes, once at week 2-4.`,
+    `${fill(pick(plan.sustain), p)}. Cost: ${gasCost(chain)} per move, no new capital needed. Time: 5-10 minutes, spread over 8 weeks.`,
+  ];
+  if (p.chains.length >= 3) {
+    steps.push(
+      `Extend the same ${p.name} usage to ${p.chains[2]}, its third chain, with a small position so the wallet spans the protocol\u2019s footprint. Cost: $100-$500 plus ${gasCost(p.chains[2] ?? chain)}. Time: 15 minutes including any bridge, hold 6 weeks.`,
+    );
   }
-  for (const r of board) {
-    const steps = r.farm_steps;
-    if (steps.length < 3 || steps.length > 12) return `${r.slug} has ${steps.length} farm steps`;
-    for (const s of steps) if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
-    if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) return `${r.slug} has implied value ${r.implied_value_usd}`;
+  if (p.tvl_usd >= 100_000_000) {
+    steps.push(
+      `Keep the ${p.name} position in a single wallet for the whole window; at this TVL scale a recognisable, steady user record is worth more than scattered small wallets. Cost: no extra capital. Time: 5 minutes of checks weekly for 8 weeks.`,
+    );
   }
-  return null;
-}
-
-/** A compact data.js: the dashboard's whole dataset as one script, no fetch and no network. */
-export function dataScript(radar: RadarData): string {
-  return `window.RADAR=${JSON.stringify(radar)};\n`;
+  return steps;
 }
