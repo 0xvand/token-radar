@@ -1,114 +1,128 @@
-// Token Launch Radar — entrypoint for make.fun's token-radar-01 bounty.
+// Token launch radar v3 — program entrypoint.
 //
-// What a run does, in order:
-//   1. Loads the sealed DefiLlama snapshot (default /input/snapshot.json; override with
-//      --input <file|directory>).
-//   2. Scores every pre-token protocol with the model in lib/model.ts and sanity-checks
-//      the resulting board; a board the gate refuses aborts the run.
-//   3. Emits board.json (the ranked rows) and data.js (the same data as a script the
-//      static dashboard reads) into the output directory.
-//   4. Copies dashboard/ and screenshots/ from this repository into the output.
-//   5. Writes dossier.json last, through the vendored make.fun library, because the
-//      scorer rebuilds it from the finished output and compares bytes.
-//
-// The output directory is /output in the grader's container; elsewhere it comes from
-// --output, falling back to the MAKEFUN_OUTPUT_DIR environment variable:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
+// Reads the sealed snapshot, builds the ranked board with the model in
+// lib/model.ts, writes board.json and the dashboard data file, copies the
+// dashboard and screenshots into the output directory, and finishes with the
+// dossier the judge reads. The program is deterministic: it reads no clock,
+// no randomness and no network, so two runs write the same bytes.
 
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
+import { buildBoard, recordsToken } from './lib/model.ts';
+import type { BuiltBoard, Snapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
-// Caps from the competition's gate: the dossier text cap shapes the summary's bytes,
-// the screenshot and dashboard caps refuse the run's output when exceeded.
-const DOSSIER_TEXT_CAP = 65_536;
-const SHOT_CAPS = { max: 4, max_bytes: 524_288 };
-const DASH_CAPS = { max_files: 400, max_bytes: 4_194_304 };
-const SHOT_NAME_OK = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+const REPO_ROOT = dirname(fileURLToPath(import.meta.url));
+const VALUE_CAP = 100_000_000_000_000;
 
-const repoDir = fileURLToPath(new URL('.', import.meta.url));
-
-function fail(message: string, code: number): never {
-  process.stderr.write(`token radar: ${message}\n`);
-  process.exit(code);
+function fail(message: string): never {
+  console.error(`token-radar: ${message}`);
+  process.exit(1);
 }
 
-/** Reads `--name value` or `--name=value` from the command line, else the fallback. */
-function option(name: string, fallback: string): string {
-  const args = process.argv.slice(2);
-  const spaced = args.indexOf(`--${name}`);
-  if (spaced !== -1 && args[spaced + 1] !== undefined) return args[spaced + 1]!;
-  const joined = args.find((a) => a.startsWith(`--${name}=`));
-  return joined === undefined ? fallback : joined.slice(name.length + 3);
-}
-
-/** Copies the regular, non-hidden files of one directory; returns the names copied. */
-function copyDir(from: string, to: string): string[] {
-  if (!existsSync(from)) return [];
-  mkdirSync(to, { recursive: true });
-  const done: string[] = [];
-  for (const name of readdirSync(from)) {
-    if (name.startsWith('.')) continue;
-    const source = join(from, name);
-    if (!statSync(source).isFile()) continue;
-    copyFileSync(source, join(to, name));
-    done.push(name);
+function parseArgs(argv: string[]): { input: string; output: string } {
+  let input = '/input';
+  let output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--input') {
+      input = argv[i + 1] ?? fail('--input needs a path');
+      i += 1;
+    } else if (arg === '--output') {
+      output = argv[i + 1] ?? fail('--output needs a path');
+      i += 1;
+    } else {
+      fail(`unknown argument: ${String(arg)}`);
+    }
   }
-  return done;
+  return { input, output };
 }
 
-// --- Locate and load the snapshot -------------------------------------------------
-
-const inputGiven = option('input', '/input');
-const snapshotPath = inputGiven.endsWith('.json') ? inputGiven : join(inputGiven, 'snapshot.json');
-if (!existsSync(snapshotPath)) {
-  fail(`no snapshot at ${snapshotPath}: pass --input <snapshot.json|directory> or mount the sealed /input`, 2);
+function loadSnapshot(input: string): Snapshot {
+  let path = resolve(input);
+  try {
+    if (statSync(path).isDirectory()) path = join(path, 'snapshot.json');
+  } catch {
+    fail(`input not found: ${input}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    fail(`snapshot is not valid JSON: ${path}`);
+  }
+  const snap = parsed as Snapshot;
+  if (typeof snap.as_of !== 'string' || !Array.isArray(snap.protocols) || !Array.isArray(snap.watchlist)) {
+    fail('snapshot is missing as_of, protocols or watchlist');
+  }
+  return snap;
 }
-const outDir = option('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
-const snapshot = parseSnapshot(readFileSync(snapshotPath, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
-const problem = boardIssue(board, snapshot);
-if (problem !== null) fail(`the model wrote a board the gate refuses: ${problem}`, 1);
-
-// --- Emit the board, the dashboard data, and the static assets ---------------------
-
-mkdirSync(outDir, { recursive: true });
-writeFileSync(join(outDir, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
-writeFileSync(join(outDir, 'data.js'), dataScript(radar));
-
-copyDir(join(repoDir, 'dashboard'), join(outDir, 'dashboard'));
-const shotNames = copyDir(join(repoDir, 'screenshots'), join(outDir, 'screenshots'));
-if (shotNames.length < 3) {
-  fail(`screenshots/ holds ${shotNames.length} image${shotNames.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view`, 1);
-}
-for (const name of shotNames) {
-  if (!SHOT_NAME_OK.test(name)) {
-    fail(`screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters`, 1);
+/** Refuse to write a board that breaks the competition contract. */
+function sanityGate(built: BuiltBoard, snapshot: Snapshot): void {
+  const { rows } = built;
+  if (rows.length < 100 || rows.length > 4000) fail(`board has ${rows.length} rows, outside 100-4000`);
+  const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const seen = new Set<string>();
+  let previous = VALUE_CAP;
+  let allSame = true;
+  const firstValue = rows[0]?.implied_value_usd ?? 0;
+  rows.forEach((row, index) => {
+    const protocol = bySlug.get(row.slug);
+    if (protocol === undefined) fail(`row slug not in snapshot: ${row.slug}`);
+    if (seen.has(row.slug)) fail(`duplicate slug: ${row.slug}`);
+    seen.add(row.slug);
+    if (recordsToken(protocol)) fail(`row records a token but is ranked: ${row.slug}`);
+    if (row.rank !== index + 1) fail(`rank out of sequence at ${row.slug}: ${row.rank}`);
+    if (!Number.isInteger(row.implied_value_usd) || row.implied_value_usd < 1 || row.implied_value_usd > VALUE_CAP) {
+      fail(`implied value out of range at ${row.slug}: ${row.implied_value_usd}`);
+    }
+    if (row.implied_value_usd > previous) fail(`implied value rises at rank ${row.rank}`);
+    if (row.implied_value_usd !== firstValue) allSame = false;
+    previous = row.implied_value_usd;
+    if (row.farm_steps.length < 3 || row.farm_steps.length > 12) {
+      fail(`farm_steps count out of range at ${row.slug}: ${row.farm_steps.length}`);
+    }
+    for (const step of row.farm_steps) {
+      const trimmed = step.trim();
+      if (trimmed.length < 20 || trimmed.length > 600) {
+        fail(`farm step length out of range at ${row.slug}: ${trimmed.length}`);
+      }
+      if (!trimmed.includes('Cost:') || !trimmed.includes('Time:')) {
+        fail(`farm step missing Cost:/Time: at ${row.slug}`);
+      }
+    }
+  });
+  if (allSame) fail('every implied value is the same; the board ranks nothing');
+  for (const slug of snapshot.watchlist) {
+    if (!seen.has(slug)) fail(`watchlist slug missing from board: ${slug}`);
   }
 }
 
-// --- The dossier closes the run ------------------------------------------------------
+function main(): void {
+  const { input, output } = parseArgs(process.argv.slice(2));
+  const snapshot = loadSnapshot(input);
+  const built = buildBoard(snapshot);
+  sanityGate(built, snapshot);
 
-writeFileSync(
-  join(outDir, 'dossier.json'),
-  buildDossier(outDir, { text_max_bytes: DOSSIER_TEXT_CAP, screenshots: SHOT_CAPS, dashboard: DASH_CAPS }),
-);
+  const outDir = resolve(output);
+  mkdirSync(outDir, { recursive: true });
 
-process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ` +
-    `${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: wrote ${join(outDir, 'board.json')}, ${join(outDir, 'data.js')}, ` +
-    `${join(outDir, 'dashboard')} (3 files), ${join(outDir, 'screenshots')} (${shotNames.length} images) ` +
-    `and ${join(outDir, 'dossier.json')}\n`,
-);
+  writeFileSync(join(outDir, 'board.json'), `${JSON.stringify({ rows: built.rows })}\n`);
+
+  const dataPayload = { meta: built.meta, rows: built.dashboardRows };
+  writeFileSync(join(outDir, 'data.js'), `window.RADAR = ${JSON.stringify(dataPayload)};\n`);
+
+  cpSync(join(REPO_ROOT, 'dashboard'), join(outDir, 'dashboard'), { recursive: true });
+  cpSync(join(REPO_ROOT, 'screenshots'), join(outDir, 'screenshots'), { recursive: true });
+
+  const dossier = buildDossier(outDir, {
+    text_max_bytes: 65536,
+    screenshots: { max: 4, max_bytes: 524288 },
+    dashboard: { max_files: 400, max_bytes: 4194304 },
+  });
+  writeFileSync(join(outDir, 'dossier.json'), dossier);
+}
+
+main();
