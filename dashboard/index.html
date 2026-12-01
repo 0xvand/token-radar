@@ -1,14 +1,79 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Launch Radar: pre-token protocols ranked by implied value</title>
+<title>Token Launch Radar — protocols with no token recorded, ranked by implied value</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<a class="skip" href="#board">Skip to the board</a>
-<main id="board" tabindex="-1" aria-busy="true"></main>
+<header class="top">
+  <div class="wrap">
+    <div class="brand">
+      <div class="mark" aria-hidden="true"></div>
+      <div>
+        <h1>Token Launch Radar</h1>
+        <p class="sub">Protocols that record no token, ranked by the value a token would carry if their record stayed as it is. <span id="asof"></span></p>
+      </div>
+    </div>
+    <div class="strip" id="strip"></div>
+    <p class="strip-note" id="strip-note"></p>
+  </div>
+</header>
+
+<div class="wrap">
+  <section class="model" id="model"></section>
+
+  <section class="controls" id="controls">
+    <label class="ctl grow">
+      <span>Search</span>
+      <input id="q" type="search" placeholder="Name, slug or category">
+    </label>
+    <label class="ctl">
+      <span>Category</span>
+      <select id="cat"></select>
+    </label>
+    <label class="ctl">
+      <span>Chain</span>
+      <select id="chain"></select>
+    </label>
+    <label class="ctl">
+      <span>Sort by</span>
+      <select id="sort">
+        <option value="value">Implied value</option>
+        <option value="tvl">TVL</option>
+        <option value="age">Tokenless age</option>
+        <option value="change">7-day change</option>
+      </select>
+    </label>
+    <div class="count" id="count"></div>
+  </section>
+
+  <main id="board-view">
+    <table class="board">
+      <thead>
+        <tr>
+          <th class="num">Rank</th>
+          <th>Protocol</th>
+          <th class="num">Implied value</th>
+          <th class="num">TVL</th>
+          <th class="num">Peers &times; multiple</th>
+          <th class="num">Age</th>
+          <th class="num">7d</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <p class="empty" id="empty" hidden>No protocol matches this filter. Clear the search or pick another category.</p>
+  </main>
+
+  <section id="detail-view" hidden></section>
+
+  <footer class="foot">
+    <p>Implied value is this radar&rsquo;s own estimate from the snapshot figures &mdash; TVL, seven-day change, tokenless age, chain breadth and traded peer multiples. It is not a prediction that a token will launch. &ldquo;No token recorded&rdquo; means the snapshot&rsquo;s DefiLlama record carries no token for the protocol.</p>
+  </footer>
+</div>
+
 <script src="../data.js"></script>
 <script src="app.js"></script>
 </body>
